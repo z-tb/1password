@@ -238,6 +238,13 @@ TOKEN=$(op read "op://Dev Secrets/GitHub Token/password")
 
 # Save a document/file field to disk
 op read "op://Dev Secrets/TLS Cert/certificate" --out-file ./cert.pem
+
+# If the vault and item are in crazy-format, note UUIDs from `op (item|vault) list` can be used
+op read "op://vaultuuid1234567890/itemuuid1234567890/password"
+
+# Can be mixed and matched as needed
+op read "op://Dev Secrets/itemuuid1234567890/password"
+op read "op://vaultuuid1234567890/GitHub Token/password"
 ```
 
 ---
