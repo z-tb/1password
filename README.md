@@ -4,8 +4,20 @@ A (hopefully helpful) reference for working with passwords, vaults, items, and f
 The [1Password CLI Ref](https://developer.1password.com/docs/cli/reference/) lists many of these if you don't mind 1000 clicks to get them.
 I'm sure Claude has already clicked through them so below is that result.  I've only tested about a handful. 
 
-Some of them are obviously more risky than others, especially when it comes to passing secrets to a container or leaving rendered secrets
+Some of them are obviously (and some not so obviously) more risky than others, especially when it comes to passing secrets to a container or leaving rendered secrets
 in a file, so use extra caution when evaluating the list.
+
+## Considerations
+
+- **Shell history exposure** - Secrets passed as CLI arguments (`password=s3cr3t`) can appear in `ps aux`, shell history, and audit logs
+- **`eval $(op signin)`** - Executes arbitrary shell output so verify PATH integrity in sensitive environments. If in doubt, always use the full path. eg: `/usr/bin/op`
+- **Plaintext on disk** - Any file produced by `op inject` or `op read > file` contains live secrets in the output. 
+- **`/proc/<pid>/environ`** - Secrets in shell variables may be readable by /proc eg: `cat /proc/<PID>/environ`
+- **`op item share`** - Generates a publicly accessible URL that anyone with the link can read
+- **`OP_SESSION_*` and `OP_SERVICE_ACCOUNT_TOKEN`** - Sensitive credentials
+- **Service account tokens** - Best practice: always set an expiration at creation and rotate on a schedule.
+- **`docker inspect`** - Secrets passed via `-e` or `--env-file` (resolved) at container runtime can be visible with docker inspect/logs (use `op run` instead)
+- **`.env.tpl` vs `.env`** - Never commit a rendered file
 
 ---
 
