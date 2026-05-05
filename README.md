@@ -1,6 +1,11 @@
 # 1Password CLI (`op`) Reference
 
-A comprehensive reference for working with passwords, vaults, items, and `.env` files using the `op` command-line tool.
+A (hopefully helpful) reference for working with passwords, vaults, items, and files using the 1Password `op` command-line tool.
+The [1Password CLI Ref](https://developer.1password.com/docs/cli/reference/) lists many of these if you don't mind 1000 clicks to get them.
+I'm sure Claude has already clicked through them so below is that result.  I've only tested about a handful. 
+
+Some of them are obviously more risky than others, especially when it comes to passing secrets to a container or leaving rendered secrets
+in a file, so use extra caution when evaluating the list.
 
 ---
 
