@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""
+opv - 1Password Variable Builder
+Interactively navigate 1Password vaults to build environment variable declarations.
+
+Usage:
+    opv                     # interactive mode
+    opv --export            # prefix output lines with 'export'
+    opv --no-clipboard      # skip clipboard copy attempts
+    opv --plain             # plain output, no rich formatting
+"""
+
+import json
+import os
+import re
+import readline
+import subprocess
+import sys
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# Rich setup (optional dep)
+# ---------------------------------------------------------------------------
+_FORCE_PLAIN = "--plain" in sys.argv
+try:
+    if _FORCE_PLAIN:
+        raise ImportError
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    HAS_RICH = True
+    console = Console()
+except ImportError:
+    HAS_RICH = False
+    console = None
+
+# ---------------------------------------------------------------------------
+# CLI flags
+# ---------------------------------------------------------------------------
+USE_EXPORT    = "--export" in sys.argv
+NO_CLIPBOARD  = "1"
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+def hdr(title: str) -> None:
+    print()
+    if HAS_RICH:
+        console.print(Panel(f"[bold cyan]{title}[/bold cyan]", border_style="dim cyan", padding=(0, 2)))
+    else:
+        bar = "-" * (len(title) + 4)
+        print(bar)
+        print(f"  {title}")
+        print(bar)
+
+def info(msg: str) -> None:
+    if HAS_RICH:
+        console.print(f"[dim]{msg}[/dim]")
+    else:
+        print(msg)
+
+def ok(msg: str) -> None:
+    if HAS_RICH:
+        console.print(f"[bold green]{msg}[/bold green]")
+    else:
+        print(msg)
+
+def warn(msg: str) -> None:
+    if HAS_RICH:
+        console.print(f"[yellow]{msg}[/yellow]")
+    else:
+        print(f"! {msg}")
+
+def err(msg: str) -> None:
+    if HAS_RICH:
+        console.print(f"[bold red]Error:[/bold red] {msg}")
+    else:
+        print(f"Error: {msg}", file=sys.stderr)
+
+# ---------------------------------------------------------------------------
+# op CLI wrappers
+# ---------------------------------------------------------------------------
+
+def op(*args) -> Optional[object]:
+    """Run op with --format=json; return parsed output or None on error."""
+    cmd = ["op"] + list(args) + ["--format=json"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return json.loads(r.stdout)
+    except subprocess.CalledProcessError as e:
+        err(e.stderr.strip() or f"op exited {e.returncode}")
+        return None
+    except json.JSONDecodeError:
+        err("could not parse op JSON output")
+        return None
+
+def check_op() -> None:
+    """Abort if op is missing or not signed in."""
+    try:
+        subprocess.run(["op", "--version"], capture_output=True, check=True)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        err("'op' CLI not found - install 1Password CLI: https://developer.1password.com/docs/cli")
+        sys.exit(1)
+
+    r = subprocess.run(["op", "account", "list", "--format=json"], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip() or r.stdout.strip() == "[]":
+        err("Not signed in to 1Password. Run: op signin")
+        sys.exit(1)
+
+# ---------------------------------------------------------------------------
+# Clipboard
+# ---------------------------------------------------------------------------
+
+def to_clipboard(text: str) -> bool:
+    if NO_CLIPBOARD:
+        print ("clipboard disabled globally")
+        return False
+    for cmd in (["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"],
+                ["wl-copy"]):
+        try:
+            subprocess.run(cmd, input=text, text=True, check=True, capture_output=True)
+            return True
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            continue
+    return False
+
+# ---------------------------------------------------------------------------
+# Numbered menu with pagination
+# ---------------------------------------------------------------------------
+
+class Back(Exception):
+    pass
+
+class Quit(Exception):
+    pass
+
+# Lines consumed by chrome outside the item table:
+#   hdr()      : 1 blank + 3 panel lines (rich) or 3 plain lines  = ~4
+#   page bar   : 1 (when paginated)
+#   filter bar : 1 (when active)
+#   hints line : 1
+#   blank+prompt: 2
+#   safety margin: 2
+_MENU_OVERHEAD = 12
+
+def _page_size() -> int:
+    """How many list rows fit given the current terminal height."""
+    try:
+        rows = os.get_terminal_size().lines
+    except OSError:
+        rows = 24
+    return max(5, rows - _MENU_OVERHEAD)
+
+def menu(items: list, label_fn, title: str, filterable: bool = True) -> object:
+    """
+    Display a numbered, paginated menu. Returns the selected item.
+    Raises Back on 'b', Quit on 'q'.
+
+    Item numbers are global (1..len(visible)) across all pages.
+    Typing any valid number selects that item immediately, regardless of
+    which page is currently displayed.
+    """
+    filt = ""
+    page = 0  # 0-indexed
+
+    while True:
+        visible = [i for i in items if filt.lower() in label_fn(i).lower()] if filt else items
+
+        ps          = _page_size()
+        total_pages = max(1, (len(visible) + ps - 1) // ps)
+        page        = max(0, min(page, total_pages - 1))
+        start       = page * ps
+        end         = min(start + ps, len(visible))
+        page_items  = visible[start:end]
+        paginated   = total_pages > 1
+
+        hdr(title)
+
+        # --- page indicator ---
+        if paginated:
+            pg_str = (f"  Page {page + 1}/{total_pages}"
+                      f"  (items {start + 1}-{end} of {len(visible)})")
+            if HAS_RICH:
+                console.print(f"[dim]{pg_str}[/dim]")
+            else:
+                print(pg_str)
+
+        # --- item table (global numbering) ---
+        if HAS_RICH:
+            t = Table(show_header=False, box=None, padding=(0, 1))
+            t.add_column("#",    style="bold cyan", no_wrap=True, width=5)
+            t.add_column("Item", style="white")
+            for n, item in enumerate(page_items, start + 1):
+                t.add_row(str(n), label_fn(item))
+            console.print(t)
+        else:
+            for n, item in enumerate(page_items, start + 1):
+                print(f"  {n:3})  {label_fn(item)}")
+
+        # --- hints bar ---
+        hints = []
+        if paginated:
+            if page > 0:
+                hints.append("p) prev")
+            if page < total_pages - 1:
+                hints.append("n) next")
+        if filterable:
+            hints.append("f) filter")
+        hints += ["b) back", "q) quit"]
+
+        if filt:
+            info(f"\n  filter: '{filt}'  ({len(visible)}/{len(items)} shown)")
+        info("\n  " + "  |  ".join(hints))
+
+        try:
+            raw = input("\n  > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise Quit
+
+        low = raw.lower()
+
+        if low == "q":
+            raise Quit
+        elif low == "b":
+            raise Back
+        elif low == "n" and paginated and page < total_pages - 1:
+            page += 1
+        elif low == "p" and paginated and page > 0:
+            page -= 1
+        elif low == "f" and filterable:
+            try:
+                filt = input("  filter text (empty to clear): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                filt = ""
+            page = 0  # reset to page 1 after every filter change
+        elif raw.isdigit():
+            n = int(raw)
+            if 1 <= n <= len(visible):
+                return visible[n - 1]       # global index - works from any page
+            else:
+                warn(f"  Enter 1-{len(visible)}")
+        else:
+            warn("  Invalid choice")
+
+# ---------------------------------------------------------------------------
+# Field helpers
+# ---------------------------------------------------------------------------
+
+_SKIP_TYPES   = {"TOTP", "SSHKEY"}
+_SECRET_TYPES = {"CONCEALED", "PASSWORD"}
+
+def usable_fields(item: dict) -> list:
+    out = []
+    for f in item.get("fields", []):
+        if f.get("type") in _SKIP_TYPES:
+            continue
+        if not f.get("value"):
+            continue
+        if not f.get("label"):
+            continue
+        out.append(f)
+    return out
+
+def field_label(f: dict) -> str:
+    lbl   = f.get("label", "?")
+    ftype = f.get("type", "")
+    val   = f.get("value", "")
+    if ftype in _SECRET_TYPES:
+        preview = "*" * min(len(val), 8)
+    else:
+        preview = val[:50] + ("..." if len(val) > 50 else "")
+    return f"{lbl:<28} [{ftype:<10}]  {preview}"
+
+# ---------------------------------------------------------------------------
+# URI + varname helpers
+# ---------------------------------------------------------------------------
+
+def make_uri(vault: str, item: str, field: str) -> str:
+    # Spaces in names need quoting at the shell level, not in the URI itself
+    return f"op://{vault}/{item}/{field}"
+
+def suggest_name(field: str) -> str:
+    slug = re.sub(r"[^A-Z0-9]", "_", field.upper())
+    slug = re.sub(r"_+", "_", slug).strip("_")
+    return slug or "VAR"
+
+def readline_prefill(prompt: str, default: str) -> str:
+    def _hook():
+        readline.insert_text(default)
+        readline.redisplay()
+    readline.set_pre_input_hook(_hook)
+    try:
+        result = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        result = default
+    finally:
+        readline.set_pre_input_hook(None)
+    return result.strip() or default
+
+def format_line(varname: str, uri: str) -> str:
+    prefix = "export " if USE_EXPORT else ""
+    return f'{prefix}{varname}=$(op read "{uri}")'
+
+# ---------------------------------------------------------------------------
+# Post-build menu
+# ---------------------------------------------------------------------------
+
+def post_build_menu() -> str:
+    """
+    Returns one of: 'field', 'item', 'vault', 'summary', 'export', 'done'
+    """
+    print()
+    choices = {
+        "1": ("field",   "Add another field from this item"),
+        "2": ("item",    "Pick a different item (same vault)"),
+        "3": ("vault",   "Pick a different vault"),
+        "4": ("summary", "Show variables"),
+        "5": ("export",  "Export variables to file"),
+        "6": ("done",    "Finish"),
+    }
+    for k, (_, desc) in choices.items():
+        info(f"  {k})  {desc}")
+    info("  q)  Quit")
+
+    while True:
+        try:
+            raw = input("\n  > ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return "done"
+        if raw == "q":
+            raise Quit
+        if raw in choices:
+            return choices[raw][0]
+        warn("  Invalid choice")
+
+# ---------------------------------------------------------------------------
+# Summary display + file export
+# ---------------------------------------------------------------------------
+# `built` is a list of dicts: {"id": str, "name": str}
+#   "id"   - op://vault_id/item_id/field    (safe for any title characters)
+#   "name" - op://vault_name/item_name/field (human-readable)
+# ---------------------------------------------------------------------------
+
+def _render_entry(entry: dict, idx: Optional[int] = None) -> None:
+    """Print one built entry showing both URI formats."""
+    prefix = f"  [{idx}]  " if idx is not None else "  "
+    if HAS_RICH:
+        console.print(f"{prefix}[bold green]{entry['id']}[/bold green]")
+        console.print(f"{'':>{len(prefix)}}[dim green]{entry['name']}[/dim green]")
+    else:
+        print(f"{prefix}{entry['id']}")
+        print(f"{'':>{len(prefix)}}{entry['name']}")
+
+def show_result(entry: dict) -> None:
+    print()
+    if HAS_RICH:
+        console.print(Panel(
+            f"[bold green]{entry['id']}[/bold green]\n[dim green]{entry['name']}[/dim green]",
+            title="[cyan]Result  (by ID / by name)[/cyan]",
+            border_style="green", padding=(0, 2)))
+    else:
+        print(f"  [by ID  ] {entry['id']}")
+        print(f"  [by name] {entry['name']}")
+    print()
+
+def show_summary(built: list) -> None:
+    if not built:
+        info("  (no variables built yet)")
+        return
+    hdr(f"Variables  ({len(built)} built)")
+    for i, entry in enumerate(built, 1):
+        _render_entry(entry, idx=i)
+        print()
+    id_block   = "\n".join(e["id"]   for e in built)
+    name_block = "\n".join(e["name"] for e in built)
+    clip_block = f"# -- by ID --\n{id_block}\n\n# -- by name --\n{name_block}"
+    if to_clipboard(clip_block):
+        ok("  All variables copied to clipboard (both formats)!")
+    else:
+        info("  (clipboard unavailable - copy above manually)")
+
+def export_to_file(built: list) -> None:
+    if not built:
+        warn("  No variables to export.")
+        return
+
+    default_path = os.path.join(os.getcwd(), "vars.env")
+    try:
+        raw = readline_prefill("  Export to file: ", default_path)
+    except (EOFError, KeyboardInterrupt):
+        info("  Export cancelled.")
+        return
+
+    dest = os.path.expanduser(raw.strip()) if raw.strip() else default_path
+
+    mode = "w"
+    if os.path.exists(dest):
+        warn(f"  '{dest}' already exists.")
+        info("  o) overwrite  |  a) append  |  c) cancel")
+        try:
+            choice = input("  > ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            info("  Export cancelled.")
+            return
+        if choice == "a":
+            mode = "a"
+        elif choice == "o":
+            mode = "w"
+        else:
+            info("  Export cancelled.")
+            return
+
+    try:
+        with open(dest, mode) as fh:
+            if mode == "a":
+                fh.write("\n")
+            for entry in built:
+                fh.write(f"# by name: {entry['name']}\n")
+                fh.write(f"{entry['id']}\n")
+        verb   = "Appended to" if mode == "a" else "Written to"
+        suffix = "s" if len(built) != 1 else ""
+        ok(f"  {verb} {dest}  ({len(built)} variable{suffix})")
+    except OSError as exc:
+        err(f"Could not write file: {exc}")
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    check_op()
+
+    hdr("opv - 1Password Variable Builder")
+    info("  Build environment variable declarations backed by op read URIs.")
+    if USE_EXPORT:
+        info("  Mode: export prefix ON")
+    print()
+
+    built: list[str] = []
+
+    try:
+        while True:
+            # ---- vault ----
+            vaults = op("vault", "list")
+            if not vaults:
+                err("No vaults accessible.")
+                sys.exit(1)
+            vaults.sort(key=lambda v: v.get("name", "").lower())
+
+            try:
+                vault = menu(vaults, lambda v: v.get("name", v["id"]),
+                             title="Select Vault", filterable=True)
+            except Back:
+                continue  # no parent level; just re-show vaults
+
+            vault_name = vault["name"]
+            vault_id   = vault["id"]
+
+            # ---- item ----
+            while True:
+                items = op("item", "list", f"--vault={vault_id}")
+                if not items:
+                    warn("No items found in this vault.")
+                    break
+                items.sort(key=lambda i: i.get("title", "").lower())
+
+                try:
+                    item = menu(items, lambda i: i.get("title", i["id"]),
+                                title=f"Select Item  [{vault_name}]", filterable=True)
+                except Back:
+                    break  # back to vault selection
+
+                item_name = item["title"]
+                item_id   = item["id"]
+
+                info(f"\n  Fetching fields for: {item_name} ...")
+                details = op("item", "get", item_id, f"--vault={vault_id}")
+                if not details:
+                    continue
+
+                fields = usable_fields(details)
+                if not fields:
+                    warn("No usable fields in this item (all empty or TOTP).")
+                    continue
+
+                # ---- field + build ----
+                while True:
+                    try:
+                        field = menu(fields, field_label,
+                                     title=f"Select Field  [{vault_name} / {item_name}]",
+                                     filterable=False)
+                    except Back:
+                        break  # back to item selection
+
+                    flabel   = field.get("label", "password")
+                    uri_id   = make_uri(vault_id,   item_id,   flabel)
+                    uri_name = make_uri(vault_name, item_name, flabel)
+                    suggest  = suggest_name(flabel)
+
+                    info(f"\n  URI (by ID  ):  {uri_id}")
+                    info(f"  URI (by name):  {uri_name}")
+                    varname = readline_prefill("  Variable name: ", suggest)
+
+                    entry = {
+                        "id":   format_line(varname, uri_id),
+                        "name": format_line(varname, uri_name),
+                    }
+                    built.append(entry)
+                    show_result(entry)
+
+                    if to_clipboard(entry["id"]):
+                        ok("  ID form copied to clipboard!")
+                    else:
+                        info("  (clipboard unavailable)")
+
+                    try:
+                        action = post_build_menu()
+                    except Quit:
+                        show_summary(built)
+                        sys.exit(0)
+
+                    if action == "field":
+                        continue
+                    elif action == "item":
+                        break
+                    elif action == "vault":
+                        raise Back
+                    elif action in ("summary", "export"):
+                        if action == "summary":
+                            show_summary(built)
+                        else:
+                            export_to_file(built)
+                        # stay in field loop; ask what to do next
+                        try:
+                            action = post_build_menu()
+                        except Quit:
+                            show_summary(built)
+                            sys.exit(0)
+                        if action == "field":
+                            continue
+                        elif action == "item":
+                            break
+                        elif action == "vault":
+                            raise Back
+                        elif action == "export":
+                            export_to_file(built)
+                            show_summary(built)
+                            sys.exit(0)
+                        else:  # summary or done
+                            show_summary(built)
+                            sys.exit(0)
+                    else:  # done
+                        show_summary(built)
+                        sys.exit(0)
+
+                # back to item selection (inner while True continues)
+
+            # back to vault selection (outer while True continues)
+
+    except Back:
+        pass
+    except Quit:
+        pass
+
+    show_summary(built)
+
+if __name__ == "__main__":
+    main()

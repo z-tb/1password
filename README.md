@@ -7,6 +7,8 @@ I'm sure Claude has already clicked through them so below is that result.  I've 
 Some of them are obviously (and some not so obviously) more risky than others, especially when it comes to passing secrets to a container or leaving rendered secrets
 in a file, so use extra caution when evaluating the list.
 
+The `opv` tool in the repo is a linux console tool to reduce some of the tedium in building 1Password paths for use in shell scripts.  It's especially useful when you need to manage more than a couple variables.  The tool was built with Claude. It implements the Python `rich` library for console integration. I've gone through it to make sure it wasn't creating temp files with secrets in them, or caching things weirdly. Looks fine. I disabled the clipboard integration by setting the global to "1". It didn't quite work anyway so this is probably best anyway.
+
 ## Considerations
 
 - **Shell history exposure** - Secrets passed as CLI arguments (`password=s3cr3t`) can appear in `ps aux`, shell history, and audit logs
@@ -224,21 +226,6 @@ Secret references are URIs that point to where a secret is stored in 1Password. 
 op://<vault>/<item>/<field>
 op://<vault>/<item>/<section>/<field>
 ```
-
-```bash
-# Basic reference
-op://My Vault/GitHub Token/password
-
-# Reference a field inside a named section
-op://My Vault/GitHub Token/Section Name/field label
-
-# Use a shell variable inside a reference (for multi-env setups)
-op://My Vault/$APP_ENV/password
-```
-
----
-
-## op read — Resolve a Secret Reference
 
 ```bash
 # Print the secret value to stdout
